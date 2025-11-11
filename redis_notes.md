@@ -8,6 +8,9 @@
 5. [Performance Characteristics](#performance-characteristics)
 6. [Use Cases](#use-cases)
 7. [Python Integration](#python-integration)
+8. [Advanced Topics](#advanced-topics)
+9. [Troubleshooting and Optimization](#troubleshooting-and-optimization)
+10. [Redis Modules](#redis-modules)
 
 ---
 
@@ -35,13 +38,36 @@
 ### 1. Core Architecture Components
 
 #### **Single-Threaded Event Loop**
-- Redis uses a single-threaded event loop model
-- All commands are executed sequentially
-- Non-blocking I/O using epoll/kqueue
-- Extremely fast due to:
-  - No context switching overhead
-  - No synchronization primitives needed
-  - Simple execution model
+
+Redis uses a single-threaded event loop model, which is fundamental to its design:
+
+**How it works:**
+```
+Client Request → Event Loop → Command Queue → Sequential Execution → Response
+     ↑                                                                    ↓
+     └─────────────────────── Non-blocking I/O ─────────────────────────┘
+```
+
+- **Event Loop**: Uses `epoll` (Linux), `kqueue` (BSD/macOS), or `select` (fallback)
+- **Command Processing**: All commands execute sequentially in a single thread
+- **I/O Handling**: Non-blocking I/O allows handling thousands of concurrent connections
+- **Why Single-Threaded?**
+  - Eliminates context switching overhead
+  - No need for locks or synchronization primitives
+  - Predictable performance (no race conditions)
+  - Simple debugging and reasoning about code
+  - CPU cache efficiency
+
+**Important Note**: While Redis is single-threaded for command execution, it uses background threads for:
+- AOF fsync (when configured)
+- Closing file descriptors
+- Some I/O operations (Redis 6.0+)
+
+**Performance Implications:**
+- One slow command blocks all others
+- CPU-bound operations should be avoided
+- Network latency doesn't block other clients
+- Ideal for I/O-bound workloads
 
 #### **Memory Management**
 - All data stored in RAM
@@ -61,22 +87,113 @@
 Redis offers two persistence mechanisms:
 
 #### **RDB (Redis Database Backup)**
-- Point-in-time snapshots
-- Binary format, compact
-- Fork-based snapshotting
-- Configurable frequency
-- Pros: Fast recovery, compact files
-- Cons: May lose data between snapshots
+
+RDB creates point-in-time snapshots of your dataset:
+
+**How RDB Works:**
+1. Redis forks a child process
+2. Child process writes dataset to temporary RDB file
+3. When complete, replaces old RDB file atomically
+4. Parent process continues serving requests
+
+**RDB File Format:**
+- Binary format (compact, fast to read/write)
+- Contains: Magic number, version, database number, key-value pairs, checksum
+- Compressed by default (configurable)
+
+**Configuration:**
+```redis
+# Save snapshot if at least N keys changed in M seconds
+save 900 1      # After 15 min if ≥1 key changed
+save 300 10     # After 5 min if ≥10 keys changed
+save 60 10000   # After 1 min if ≥10000 keys changed
+
+# Disable RDB (use empty string)
+save ""
+
+# Compression
+rdbcompression yes
+
+# Checksum verification
+rdbchecksum yes
+```
+
+**Pros:**
+- Fast recovery (loads entire dataset quickly)
+- Compact file size
+- Minimal performance impact (fork happens in background)
+- Good for backups and disaster recovery
+
+**Cons:**
+- May lose data between snapshots (up to N seconds of data)
+- Fork can be expensive for large datasets (copy-on-write memory)
+- Not suitable for datasets larger than available RAM
+
+**When to Use:**
+- Backup and disaster recovery
+- Fast restart scenarios
+- When some data loss is acceptable
 
 #### **AOF (Append-Only File)**
-- Logs every write operation
-- More durable than RDB
-- Can be synced:
-  - `everysec`: Sync every second (default)
-  - `always`: Sync on every write
-  - `no`: Let OS decide
-- Pros: Better durability, human-readable
-- Cons: Larger files, slower recovery
+
+AOF logs every write operation received by the server:
+
+**How AOF Works:**
+1. Every write command is appended to AOF file
+2. On restart, Redis replays AOF file to reconstruct dataset
+3. AOF file grows over time (can be rewritten/compressed)
+
+**AOF Rewrite Process:**
+- Creates new AOF file with minimal commands
+- Happens automatically when AOF size exceeds threshold
+- Uses fork + background rewrite (similar to RDB)
+- Old AOF and new AOF exist during rewrite
+
+**Sync Policies:**
+```redis
+appendonly yes
+appendfsync everysec  # Default: balance between performance and durability
+```
+
+- **`always`**: Sync on every write (safest, slowest)
+  - Maximum durability (no data loss)
+  - Can reduce throughput significantly
+  - Use only for critical data
+  
+- **`everysec`**: Sync every second (recommended)
+  - Good balance of durability and performance
+  - May lose up to 1 second of data
+  - Default and recommended setting
+  
+- **`no`**: Let OS decide (fastest, least durable)
+  - OS buffers writes
+  - May lose several seconds of data
+  - Best performance but risky
+
+**AOF Rewrite Configuration:**
+```redis
+# Trigger rewrite when AOF is 100% larger than last rewrite
+auto-aof-rewrite-percentage 100
+
+# Minimum AOF size to trigger rewrite
+auto-aof-rewrite-min-size 64mb
+```
+
+**Pros:**
+- Maximum durability (with `always` sync)
+- Human-readable format (can inspect/edit)
+- Can recover from partial corruption
+- Better for datasets larger than RAM
+
+**Cons:**
+- Larger file size than RDB
+- Slower recovery (must replay all commands)
+- Can impact performance during rewrites
+
+**When to Use:**
+- When data loss is unacceptable
+- When you need to audit all operations
+- For write-heavy workloads
 
 #### **Hybrid Approach**
 - Use both RDB and AOF together
@@ -150,16 +267,77 @@ Sentinel 3 ──┘
 ## Data Structures
 
 ### 1. Strings
-- Simple key-value pairs
-- Can store strings, integers, floats
-- Max size: 512 MB
-- Operations: GET, SET, INCR, DECR, APPEND
+
+The simplest Redis data type - a key associated with a value.
+
+**Characteristics:**
+- Can store strings, integers (up to 64-bit signed), floats
+- Maximum size: 512 MB per value
+- Binary-safe (can store any binary data)
+- Most memory-efficient for simple values
+
+**Common Operations:**
+```redis
+SET key value [EX seconds] [NX|XX]
+GET key
+INCR key          # Atomic increment
+DECR key          # Atomic decrement
+INCRBY key amount
+APPEND key value
+STRLEN key
+GETRANGE key start end
+SETRANGE key offset value
+MGET key1 key2    # Get multiple keys
+MSET key1 val1 key2 val2
+```
+
+**Use Cases:**
+- Caching simple values
+- Counters (page views, likes)
+- Simple flags (feature toggles)
+- Storing serialized objects (JSON, MessagePack)
+
+**Memory Efficiency:**
+- For small values (< 44 bytes), Redis uses embedded strings (no pointer overhead)
+- For larger values, Redis allocates separate memory
+- Use appropriate data types: integers stored as integers, not strings
 
 ### 2. Lists
-- Ordered collection of strings
-- Implemented as linked lists
-- Operations: LPUSH, RPUSH, LPOP, RPOP, LRANGE
-- Use cases: Queues, stacks, timelines
+
+Ordered collection of strings, where elements can be added/removed from both ends.
+
+**Implementation:**
+- Redis 3.2+: Uses "quicklist" (linked list of ziplists)
+- Before 3.2: Used linked lists (less memory efficient)
+- O(1) for operations on head/tail
+- O(N) for operations in the middle
+
+**Common Operations:**
+```redis
+LPUSH key value [value ...]    # Add to left (head)
+RPUSH key value [value ...]    # Add to right (tail)
+LPOP key                        # Remove from left
+RPOP key                        # Remove from right
+LRANGE key start stop           # Get range of elements
+LLEN key                        # Get length
+LINDEX key index                # Get element at index
+LSET key index value            # Set element at index
+LTRIM key start stop           # Trim list to range
+BLPOP key [key ...] timeout    # Blocking pop from left
+BRPOP key [key ...] timeout    # Blocking pop from right
+```
+
+**Use Cases:**
+- **Queues**: LPUSH + BRPOP (FIFO)
+- **Stacks**: LPUSH + LPOP (LIFO)
+- **Timelines**: Recent activity feeds
+- **Message queues**: Simple pub/sub alternative
+- **Recent items**: Keep last N items
+
+**Performance Notes:**
+- Very fast for head/tail operations
+- Avoid LRANGE on large lists (use LTRIM to keep lists small)
+- Blocking operations (BLPOP/BRPOP) enable efficient queue consumers
 
 ### 3. Sets
 - Unordered collection of unique strings
@@ -174,9 +352,50 @@ Sentinel 3 ──┘
 - Use cases: Leaderboards, rankings, time-series
 
 ### 5. Hashes
-- Field-value pairs within a key
-- Operations: HSET, HGET, HGETALL, HDEL
-- Use cases: User profiles, objects, counters
+
+Maps between string fields and string values - perfect for representing objects.
+
+**Implementation:**
+- Uses hash table internally
+- O(1) average case for field operations
+- Memory efficient for objects with many fields
+- Better than storing JSON strings for objects
+
+**Common Operations:**
+```redis
+HSET key field value [field value ...]
+HGET key field
+HGETALL key                      # Get all fields and values
+HMGET key field [field ...]      # Get multiple fields
+HMSET key field value [field value ...]
+HDEL key field [field ...]
+HKEYS key                        # Get all field names
+HVALS key                        # Get all values
+HLEN key                         # Get number of fields
+HEXISTS key field                # Check if field exists
+HINCRBY key field increment      # Increment numeric field
+HINCRBYFLOAT key field increment
+```
+
+**Use Cases:**
+- **User profiles**: Store user data efficiently
+- **Object storage**: Represent objects without serialization overhead
+- **Counters per entity**: Track multiple metrics per key
+- **Configuration**: Store application settings
+
+**Memory Efficiency:**
+- More efficient than storing JSON strings
+- Small hashes (< 512 fields, < 64 bytes per field) use ziplist encoding
+- Large hashes use hash table encoding
+- Use HGETALL sparingly on large hashes (use HGET for specific fields)
+
+**Example:**
+```redis
+# Instead of: SET user:123 '{"name":"John","email":"john@example.com"}'
+# Use:
+HSET user:123 name "John" email "john@example.com"
+# Benefits: Update individual fields, less memory, faster access
+```
 
 ### 6. Bitmaps
 - String operations on bits
@@ -423,6 +642,327 @@ for message in pubsub.listen():
 
 ---
 
+---
+
+## Advanced Topics
+
+### Transactions (MULTI/EXEC)
+
+Redis transactions allow grouping commands for atomic execution:
+
+**How Transactions Work:**
+```redis
+MULTI
+SET key1 value1
+SET key2 value2
+INCR counter
+EXEC
+```
+
+**Key Points:**
+- Commands are queued, not executed immediately
+- All commands execute atomically (or none)
+- No rollback on errors (Redis doesn't support rollback)
+- WATCH allows optimistic locking
+- Transactions are not isolated (other clients can see intermediate states)
+
+**WATCH for Optimistic Locking:**
+```redis
+WATCH key
+MULTI
+SET key newvalue
+EXEC  # Fails if key was modified by another client
+```
+
+**Use Cases:**
+- Ensuring multiple operations happen together
+- Conditional updates with WATCH
+- Atomic increments/decrements
+
+**Limitations:**
+- No rollback capability
+- Errors don't stop execution (only syntax errors do)
+- Not true ACID transactions
+
+### Lua Scripting
+
+Execute complex logic server-side atomically:
+
+**Benefits:**
+- Atomic execution (no other commands interleave)
+- Reduced network round-trips
+- Can access multiple keys
+- Better performance for complex operations
+
+**Example:**
+```lua
+-- Check and decrement inventory atomically
+local current = redis.call('GET', KEYS[1])
+if tonumber(current) >= tonumber(ARGV[1]) then
+    return redis.call('DECRBY', KEYS[1], ARGV[1])
+else
+    return -1
+end
+```
+
+**Best Practices:**
+- Keep scripts simple and fast
+- Avoid long-running scripts (blocks Redis)
+- Use KEYS[] for keys, ARGV[] for arguments
+- Return appropriate values
+
+### Pipelining
+
+Send multiple commands without waiting for responses:
+
+**Benefits:**
+- Reduces network round-trips
+- Significantly improves throughput
+- Commands execute in order
+
+**Python Example:**
+```python
+pipe = r.pipeline()
+pipe.set('key1', 'value1')
+pipe.set('key2', 'value2')
+pipe.get('key1')
+results = pipe.execute()  # Returns [True, True, 'value1']
+```
+
+**When to Use:**
+- Batch operations
+- High-throughput scenarios
+- Reducing latency for multiple operations
+
+### Pub/Sub (Publish/Subscribe)
+
+Messaging pattern for broadcasting messages:
+
+**How it Works:**
+```
+Publisher → Channel → Subscribers
+```
+
+**Operations:**
+```redis
+PUBLISH channel message
+SUBSCRIBE channel [channel ...]
+PSUBSCRIBE pattern
+UNSUBSCRIBE [channel ...]
+```
+
+**Characteristics:**
+- Fire-and-forget (no message persistence)
+- Subscribers only receive messages after subscription
+- No message queuing
+- Use Redis Streams for persistent messaging
+
+**Use Cases:**
+- Real-time notifications
+- Event broadcasting
+- Chat systems
+- Cache invalidation signals
+
+### Redis Streams
+
+Log-like data structure for persistent messaging:
+
+**Features:**
+- Persistent message storage
+- Consumer groups
+- Message acknowledgment
+- Range queries
+- Time-based queries
+
+**Operations:**
+```redis
+XADD stream * field value [field value ...]
+XREAD [COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
+XGROUP CREATE stream groupname id
+XREADGROUP GROUP group consumer [COUNT count] [BLOCK ms] STREAMS key [key ...] id [id ...]
+```
+
+**Use Cases:**
+- Message queues
+- Event sourcing
+- Activity feeds
+- Log aggregation
+
+---
+
+## Troubleshooting and Optimization
+
+### Common Issues and Solutions
+
+#### 1. Memory Issues
+
+**Problem**: Redis running out of memory
+
+**Solutions:**
+- Set `maxmemory` and appropriate eviction policy
+- Use appropriate data structures (hashes vs JSON strings)
+- Enable compression for large values
+- Monitor memory usage: `INFO memory`
+- Use `MEMORY USAGE key` to analyze key sizes
+
+**Memory Optimization Tips:**
+- Use hashes instead of JSON strings for objects
+- Use integers instead of strings for numeric values
+- Set appropriate TTLs
+- Use ziplist encoding for small lists/hashes/sets
+- Consider Redis modules for compression
+
+#### 2. Slow Performance
+
+**Problem**: Slow response times
+
+**Diagnosis:**
+```redis
+SLOWLOG GET 10  # Get last 10 slow commands
+INFO stats      # Check command statistics
+MONITOR         # Watch all commands (use sparingly)
+```
+
+**Common Causes:**
+- Large values (use appropriate data structures)
+- KEYS command on large datasets (use SCAN instead)
+- Complex operations (use Lua scripts or optimize)
+- Network latency
+- Memory pressure causing eviction
+
+**Solutions:**
+- Use SCAN instead of KEYS
+- Pipeline multiple commands
+- Use appropriate data structures
+- Optimize Lua scripts
+- Check network latency
+- Monitor eviction rate
+
+#### 3. Connection Issues
+
+**Problem**: Too many connections or connection errors
+
+**Solutions:**
+- Use connection pooling
+- Set `timeout` to close idle connections
+- Monitor connections: `INFO clients`
+- Use `CLIENT LIST` to see active connections
+- Set `maxclients` appropriately
+
+#### 4. Persistence Issues
+
+**Problem**: Data loss or slow restarts
+
+**Solutions:**
+- Use AOF with `appendfsync everysec` for durability
+- Regular RDB backups for fast recovery
+- Monitor `aof_last_write_status`
+- Check disk I/O performance
+- Consider Redis persistence trade-offs
+
+### Performance Tuning
+
+#### 1. Memory Optimization
+
+```redis
+# Use ziplist encoding for small collections
+hash-max-ziplist-entries 512
+hash-max-ziplist-value 64
+list-max-ziplist-size -2
+set-max-intset-entries 512
+zset-max-ziplist-entries 128
+zset-max-ziplist-value 64
+```
+
+#### 2. Persistence Tuning
+
+```redis
+# For better performance (less durability)
+appendfsync no
+save ""  # Disable RDB if using AOF
+
+# For better durability (less performance)
+appendfsync always
+save 60 1000  # More frequent RDB
+```
+
+#### 3. Network Optimization
+
+- Use pipelining for batch operations
+- Keep connections alive (connection pooling)
+- Minimize round-trips
+- Use local Redis when possible
+
+#### 4. Command Optimization
+
+- Use MGET/MSET instead of multiple GET/SET
+- Use HGETALL only when needed (use HGET for specific fields)
+- Avoid KEYS command (use SCAN)
+- Use appropriate data structures
+
+### Monitoring Best Practices
+
+**Key Metrics to Monitor:**
+- Memory usage and eviction rate
+- Hit/miss ratio for caching
+- Command latency (P50, P95, P99)
+- Connection count
+- Replication lag
+- AOF/RDB status
+- Slow log entries
+
+**Tools:**
+- `redis-cli --stat` - Real-time statistics
+- `INFO` command - Comprehensive server info
+- `SLOWLOG` - Slow command log
+- RedisInsight - GUI monitoring tool
+- Prometheus + Redis exporter
+
+---
+
+## Redis Modules
+
+Redis modules extend functionality beyond core features:
+
+### Popular Modules
+
+#### 1. RedisJSON
+- Native JSON support
+- JSONPath queries
+- Atomic JSON operations
+
+#### 2. RedisSearch
+- Full-text search
+- Secondary indexing
+- Faceted search
+- Aggregations
+
+#### 3. RedisTimeSeries
+- Time-series data
+- Downsampling
+- Aggregations
+- Retention policies
+
+#### 4. RedisBloom
+- Probabilistic data structures
+- Bloom filters
+- Cuckoo filters
+- Count-min sketch
+
+#### 5. RedisGraph
+- Graph database
+- Cypher queries
+- Graph algorithms
+
+**Loading Modules:**
+```redis
+MODULE LOAD /path/to/module.so
+# Or in redis.conf:
+loadmodule /path/to/module.so
+```
+
+---
+
 ## Conclusion
 
 Redis is a powerful, versatile tool that excels at:
@@ -431,11 +971,22 @@ Redis is a powerful, versatile tool that excels at:
 - Real-time applications
 - Session management
 - Pub/sub messaging
+- Real-time analytics
 
 Understanding its architecture helps in:
 - Optimizing performance
 - Designing scalable systems
 - Choosing appropriate data structures
 - Configuring for reliability
+- Troubleshooting issues
 
-The single-threaded model, combined with in-memory storage and efficient data structures, makes Redis one of the fastest data stores available.
+The single-threaded model, combined with in-memory storage and efficient data structures, makes Redis one of the fastest data stores available. However, understanding its limitations and trade-offs is crucial for effective use in production environments.
+
+**Key Takeaways:**
+1. Choose the right data structure for your use case
+2. Understand persistence trade-offs (RDB vs AOF)
+3. Use pipelining and Lua scripts to reduce round-trips
+4. Monitor memory usage and set appropriate eviction policies
+5. Use connection pooling and handle errors gracefully
+6. Consider Redis modules for extended functionality
+7. Plan for high availability (replication, Sentinel, Cluster)

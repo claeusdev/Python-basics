@@ -14,24 +14,56 @@ import redis
 import json
 import time
 import uuid
-from typing import Optional, Dict, List
+import threading
+from typing import Optional, Dict, List, Callable
 from datetime import timedelta
 from functools import wraps
+from contextlib import contextmanager
 
 
 class RedisECommerceApp:
     """E-commerce application using Redis for various features"""
     
-    def __init__(self, host='localhost', port=6379, db=0):
-        """Initialize Redis connection"""
-        self.redis_client = redis.Redis(
-            host=host,
-            port=port,
-            db=db,
-            decode_responses=True  # Automatically decode responses to strings
-        )
-        self.redis_client.ping()  # Test connection
-        print("✓ Connected to Redis successfully")
+    def __init__(self, host='localhost', port=6379, db=0, use_pool=True):
+        """
+        Initialize Redis connection
+        
+        Args:
+            host: Redis host
+            port: Redis port
+            db: Redis database number
+            use_pool: Whether to use connection pooling (recommended)
+        """
+        if use_pool:
+            # Use connection pooling for better performance
+            self.pool = redis.ConnectionPool(
+                host=host,
+                port=port,
+                db=db,
+                decode_responses=True,
+                max_connections=50,
+                retry_on_timeout=True,
+                socket_connect_timeout=5,
+                socket_timeout=5
+            )
+            self.redis_client = redis.Redis(connection_pool=self.pool)
+        else:
+            self.redis_client = redis.Redis(
+                host=host,
+                port=port,
+                db=db,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=5
+            )
+        
+        # Test connection with retry
+        try:
+            self.redis_client.ping()
+            print("✓ Connected to Redis successfully")
+        except redis.ConnectionError as e:
+            print(f"✗ Failed to connect to Redis: {e}")
+            raise
     
     # ==================== PRODUCT CACHING ====================
     
@@ -302,25 +334,44 @@ class RedisECommerceApp:
     
     def decrement_inventory(self, product_id: str, quantity: int = 1) -> bool:
         """
-        Decrement inventory atomically
+        Decrement inventory atomically using Lua script
+        This ensures atomicity even with concurrent requests
+        
         Returns True if successful, False if insufficient stock
         """
         inventory_key = f"inventory:{product_id}"
         
-        # Use Redis DECRBY for atomic operation
-        current_stock = self.redis_client.get(inventory_key)
+        # Lua script for atomic check-and-decrement
+        lua_script = """
+        local current = redis.call('GET', KEYS[1])
+        if current == false then
+            -- Initialize from ARGV if not exists
+            current = tonumber(ARGV[2])
+            redis.call('SET', KEYS[1], current)
+        end
+        current = tonumber(current)
+        local qty = tonumber(ARGV[1])
+        if current >= qty then
+            redis.call('DECRBY', KEYS[1], qty)
+            return 1
+        else
+            return 0
+        end
+        """
         
+        # Get initial stock if needed
+        current_stock = self.redis_client.get(inventory_key)
         if current_stock is None:
-            # Initialize from product data
             product = self.get_product_from_db(product_id)
             initial_stock = product.get("stock", 0)
-            self.redis_client.set(inventory_key, initial_stock)
-            current_stock = initial_stock
+        else:
+            initial_stock = int(current_stock)
         
-        current_stock = int(current_stock)
+        # Execute Lua script atomically
+        script = self.redis_client.register_script(lua_script)
+        result = script(keys=[inventory_key], args=[quantity, initial_stock])
         
-        if current_stock >= quantity:
-            self.redis_client.decrby(inventory_key, quantity)
+        if result == 1:
             print(f"✓ Decremented inventory for {product_id} by {quantity}")
             return True
         else:
@@ -341,11 +392,182 @@ class RedisECommerceApp:
         
         return int(stock)
     
+    # ==================== PIPELINING ====================
+    
+    @contextmanager
+    def pipeline(self):
+        """Context manager for Redis pipelining"""
+        pipe = self.redis_client.pipeline()
+        try:
+            yield pipe
+            pipe.execute()
+        except Exception as e:
+            pipe.reset()
+            raise e
+    
+    def batch_update_products(self, products: Dict[str, Dict]):
+        """
+        Batch update multiple products using pipelining
+        More efficient than individual SET operations
+        """
+        with self.pipeline() as pipe:
+            for product_id, product_data in products.items():
+                key = f"product:{product_id}"
+                pipe.setex(key, 3600, json.dumps(product_data))
+        print(f"✓ Batch updated {len(products)} products")
+    
+    # ==================== TRANSACTIONS ====================
+    
+    def update_cart_with_transaction(self, session_id: str, updates: Dict[str, int]):
+        """
+        Update cart using Redis transaction (MULTI/EXEC)
+        Ensures all updates happen atomically or not at all
+        """
+        cart_key = f"cart:{session_id}"
+        
+        pipe = self.redis_client.pipeline()
+        try:
+            pipe.multi()
+            for product_id, quantity in updates.items():
+                if quantity > 0:
+                    pipe.hset(cart_key, product_id, quantity)
+                else:
+                    pipe.hdel(cart_key, product_id)
+            pipe.expire(cart_key, 604800)
+            pipe.execute()
+            print(f"✓ Updated cart transactionally")
+        except Exception as e:
+            pipe.reset()
+            print(f"✗ Transaction failed: {e}")
+            raise
+    
+    # ==================== PUB/SUB ====================
+    
+    def publish_event(self, channel: str, event_data: Dict):
+        """Publish an event to a channel"""
+        message = json.dumps(event_data)
+        subscribers = self.redis_client.publish(channel, message)
+        print(f"✓ Published event to {channel} ({subscribers} subscribers)")
+        return subscribers
+    
+    def subscribe_to_events(self, channels: List[str], callback: Callable):
+        """
+        Subscribe to channels and process messages with callback
+        
+        Args:
+            channels: List of channel names to subscribe to
+            callback: Function to call with (channel, message) for each message
+        """
+        pubsub = self.redis_client.pubsub()
+        pubsub.subscribe(*channels)
+        
+        def listener():
+            try:
+                for message in pubsub.listen():
+                    if message['type'] == 'message':
+                        try:
+                            data = json.loads(message['data'])
+                            callback(message['channel'], data)
+                        except json.JSONDecodeError:
+                            callback(message['channel'], message['data'])
+            except Exception as e:
+                print(f"✗ Subscription error: {e}")
+            finally:
+                pubsub.close()
+        
+        thread = threading.Thread(target=listener, daemon=True)
+        thread.start()
+        print(f"✓ Subscribed to channels: {', '.join(channels)}")
+        return pubsub
+    
+    # ==================== CACHE WARMING ====================
+    
+    def warm_cache(self, product_ids: List[str]):
+        """
+        Pre-load products into cache (cache warming)
+        Useful after server restart or cache flush
+        """
+        print(f"\nWarming cache for {len(product_ids)} products...")
+        
+        with self.pipeline() as pipe:
+            for product_id in product_ids:
+                product = self.get_product_from_db(product_id)
+                key = f"product:{product_id}"
+                pipe.setex(key, 3600, json.dumps(product))
+        
+        print("✓ Cache warming complete")
+    
+    # ==================== CACHE INVALIDATION ====================
+    
+    def invalidate_product_cache(self, product_id: str):
+        """Invalidate cached product"""
+        key = f"product:{product_id}"
+        self.redis_client.delete(key)
+        print(f"✓ Invalidated cache for {product_id}")
+    
+    def invalidate_category_cache(self, category: str):
+        """Invalidate all products in a category"""
+        # Note: In production, maintain a category index
+        # For demo, we'll use a pattern match (not recommended for large datasets)
+        pattern = f"product:*"
+        keys = []
+        for key in self.redis_client.scan_iter(match=pattern):
+            product_data = self.redis_client.get(key)
+            if product_data:
+                product = json.loads(product_data)
+                if product.get('category') == category:
+                    keys.append(key)
+        
+        if keys:
+            self.redis_client.delete(*keys)
+            print(f"✓ Invalidated {len(keys)} products in category {category}")
+    
+    # ==================== ANALYTICS ENHANCEMENTS ====================
+    
+    def get_cart_value(self, session_id: str) -> float:
+        """Calculate total cart value"""
+        cart = self.get_cart(session_id)
+        total = 0.0
+        
+        # Use pipelining for batch product lookups
+        with self.pipeline() as pipe:
+            for product_id in cart.keys():
+                pipe.get(f"product:{product_id}")
+            products = pipe.execute()
+        
+        for product_json, quantity in zip(products, cart.values()):
+            if product_json:
+                product = json.loads(product_json)
+                total += product.get('price', 0) * quantity
+        
+        return total
+    
+    def get_user_activity_summary(self, user_id: str) -> Dict:
+        """Get summary of user activity"""
+        session_key = f"user_session:{user_id}"
+        session_id = self.redis_client.get(session_key)
+        
+        if not session_id:
+            return {"error": "No active session"}
+        
+        session = self.get_session(session_id)
+        cart = self.get_cart(session_id)
+        cart_value = self.get_cart_value(session_id)
+        
+        return {
+            "user_id": user_id,
+            "session_id": session_id,
+            "session_created": session.get("created_at") if session else None,
+            "cart_items": len(cart),
+            "cart_value": cart_value,
+            "cart_contents": cart
+        }
+    
     # ==================== UTILITY METHODS ====================
     
     def clear_all_data(self):
         """Clear all application data (for testing)"""
-        # Get all keys with our prefixes
+        # Use SCAN instead of KEYS for better performance
         patterns = [
             "product:*",
             "session:*",
@@ -357,12 +579,34 @@ class RedisECommerceApp:
             "user_session:*"
         ]
         
+        total_deleted = 0
         for pattern in patterns:
-            keys = self.redis_client.keys(pattern)
+            keys = list(self.redis_client.scan_iter(match=pattern))
             if keys:
-                self.redis_client.delete(*keys)
+                # Delete in batches to avoid blocking
+                batch_size = 100
+                for i in range(0, len(keys), batch_size):
+                    batch = keys[i:i + batch_size]
+                    self.redis_client.delete(*batch)
+                    total_deleted += len(batch)
         
-        print("✓ Cleared all application data")
+        print(f"✓ Cleared {total_deleted} keys")
+    
+    def get_stats(self) -> Dict:
+        """Get Redis statistics"""
+        info = self.redis_client.info()
+        return {
+            "connected_clients": info.get("connected_clients", 0),
+            "used_memory_human": info.get("used_memory_human", "0B"),
+            "used_memory_peak_human": info.get("used_memory_peak_human", "0B"),
+            "total_commands_processed": info.get("total_commands_processed", 0),
+            "keyspace_hits": info.get("keyspace_hits", 0),
+            "keyspace_misses": info.get("keyspace_misses", 0),
+            "hit_rate": (
+                info.get("keyspace_hits", 0) / 
+                (info.get("keyspace_hits", 0) + info.get("keyspace_misses", 1))
+            ) * 100
+        }
 
 
 def demo_application():
@@ -458,9 +702,90 @@ def demo_application():
     
     print(f"\nInitial inventory for prod_001: {app.get_inventory('prod_001')}")
     
-    # Decrement inventory
+    # Decrement inventory (using Lua script for atomicity)
     app.decrement_inventory("prod_001", 5)
     print(f"Inventory after decrement: {app.get_inventory('prod_001')}")
+    
+    # ========== 7. PIPELINING DEMO ==========
+    print("\n\n[7] PIPELINING DEMONSTRATION")
+    print("-" * 60)
+    
+    # Batch update products using pipelining
+    batch_products = {
+        "prod_004": {"id": "prod_004", "name": "Monitor 27\"", "price": 299.99, "category": "Electronics", "stock": 30},
+        "prod_005": {"id": "prod_005", "name": "Webcam HD", "price": 79.99, "category": "Accessories", "stock": 100}
+    }
+    app.batch_update_products(batch_products)
+    
+    # ========== 8. TRANSACTIONS DEMO ==========
+    print("\n\n[8] TRANSACTIONS DEMONSTRATION")
+    print("-" * 60)
+    
+    # Update cart using transaction
+    cart_updates = {
+        "prod_001": 1,  # Update quantity
+        "prod_002": 0,  # Remove item
+        "prod_004": 2   # Add new item
+    }
+    app.update_cart_with_transaction(session_id, cart_updates)
+    print(f"Cart after transaction: {app.get_cart(session_id)}")
+    
+    # ========== 9. PUB/SUB DEMO ==========
+    print("\n\n[9] PUB/SUB MESSAGING DEMONSTRATION")
+    print("-" * 60)
+    
+    # Set up subscriber
+    def event_handler(channel, data):
+        print(f"  📢 Event received on {channel}: {data}")
+    
+    app.subscribe_to_events(["order:created", "product:updated"], event_handler)
+    time.sleep(0.5)  # Give subscriber time to connect
+    
+    # Publish events
+    app.publish_event("order:created", {
+        "order_id": "order_123",
+        "user_id": user_id,
+        "total": 1299.99
+    })
+    
+    app.publish_event("product:updated", {
+        "product_id": "prod_001",
+        "action": "price_change",
+        "new_price": 1199.99
+    })
+    
+    time.sleep(0.5)  # Allow messages to be received
+    
+    # ========== 10. CACHE WARMING DEMO ==========
+    print("\n\n[10] CACHE WARMING DEMONSTRATION")
+    print("-" * 60)
+    
+    # Warm cache with popular products
+    popular_ids = ["prod_001", "prod_002", "prod_003"]
+    app.warm_cache(popular_ids)
+    
+    # ========== 11. USER ACTIVITY SUMMARY ==========
+    print("\n\n[11] USER ACTIVITY SUMMARY")
+    print("-" * 60)
+    
+    summary = app.get_user_activity_summary(user_id)
+    print(f"\nUser Activity:")
+    print(f"  Session ID: {summary.get('session_id')}")
+    print(f"  Cart Items: {summary.get('cart_items')}")
+    print(f"  Cart Value: ${summary.get('cart_value', 0):.2f}")
+    print(f"  Cart Contents: {summary.get('cart_contents')}")
+    
+    # ========== 12. STATISTICS ==========
+    print("\n\n[12] REDIS STATISTICS")
+    print("-" * 60)
+    
+    stats = app.get_stats()
+    print(f"\nRedis Stats:")
+    print(f"  Connected Clients: {stats['connected_clients']}")
+    print(f"  Memory Used: {stats['used_memory_human']}")
+    print(f"  Memory Peak: {stats['used_memory_peak_human']}")
+    print(f"  Commands Processed: {stats['total_commands_processed']}")
+    print(f"  Cache Hit Rate: {stats['hit_rate']:.2f}%")
     
     # ========== SUMMARY ==========
     print("\n\n" + "="*60)
@@ -472,7 +797,12 @@ def demo_application():
     print("  ✓ Shopping cart (Hashes)")
     print("  ✓ Rate limiting (Sorted Sets)")
     print("  ✓ Real-time analytics (Counters & Sorted Sets)")
-    print("  ✓ Inventory management (Atomic operations)")
+    print("  ✓ Inventory management (Lua scripts for atomicity)")
+    print("  ✓ Pipelining (Batch operations)")
+    print("  ✓ Transactions (MULTI/EXEC)")
+    print("  ✓ Pub/Sub (Event messaging)")
+    print("  ✓ Cache warming (Pre-loading)")
+    print("  ✓ Connection pooling")
     print("\n")
 
 
